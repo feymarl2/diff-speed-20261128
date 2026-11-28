@@ -1,247 +1,299 @@
-// Faster drop-in for makefun-diff 1.0.0: returns exactly its patch string for
-// every input { old, new }. Same greedy Myers search, same tie-break (deletion
-// preferred on equal reach), same patch format; the speed comes from integer
-// line IDs, typed-array frontiers, and allocation-free inner loops.
+// Fast exact drop-in for makefun-diff 1.0.0's patch rule.
+//
+// Method (written from the published rule):
+//   1. Split each text into lines (cut after every "\n"; a trailing line
+//      without "\n" is a line; the empty text has none).
+//   2. Keep the longest common line prefix, then the longest common line
+//      suffix of what remains.
+//   3. Between them run Myers's greedy search: for d = 0,1,2,... and each
+//      diagonal k = x - y, keep the furthest x reachable with d edits.
+//      The deletion candidate (x = V[k-1] + 1) and the insertion candidate
+//      (x = V[k+1]) compete; the larger x wins and a tie goes to the
+//      deletion. A move past either text's end is not a candidate. After
+//      the move, follow the run of equal lines as far as it goes. The
+//      first point reaching both ends ends the search.
+//   4. Recover the script by walking the stored V rows back from the end,
+//      reapplying the same candidate rule at each level.
+//   5. Format hunks: change runs list deletions before insertions, show up
+//      to 3 kept lines around each run, and runs at most 6 kept lines
+//      apart share a hunk. A line ending its text without "\n" is written
+//      with one and followed by a "%" line.
+//
+// Speed: lines are interned to integer ids (new-only lines share the id
+// -1, which no old line has, so cross-text equality stays exact), the
+// search runs on Int32Arrays, and the patch is built with one array join.
 
-const FORMAT = 'makefun-diff/1';
-const CONTEXT = 3;
-
-// Op codes for the edit script.
-const KEEP = 0;
-const DEL = 1;
-const INS = 2;
-
-/** Split a text into line parts and integer IDs. parts[i] is line i's text
- *  without its newline; the last line is "bare" when the text is non-empty
- *  and does not end in '\n'. Line identity includes newline presence, so
- *  newline lines and bare lines draw IDs from separate maps sharing one
- *  counter. */
-function tokenize(text, mapNl, mapBare, counter) {
-  const parts = text.split('\n');
-  const last = parts.length - 1;
-  const bare = parts[last] !== '';
-  const len = last + (bare ? 1 : 0);
-  const ids = new Int32Array(len);
-  for (let i = 0; i < last; i++) {
-    const part = parts[i];
-    let id = mapNl.get(part);
-    if (id === undefined) {
-      id = counter.next++;
-      mapNl.set(part, id);
+function tokenize(text) {
+  const lines = [];
+  const len = text.length;
+  let start = 0;
+  while (start < len) {
+    const idx = text.indexOf('\n', start);
+    if (idx === -1) {
+      lines.push(text.slice(start));
+      break;
     }
-    ids[i] = id;
+    lines.push(text.slice(start, idx + 1));
+    start = idx + 1;
   }
-  if (bare) {
-    const part = parts[last];
-    let id = mapBare.get(part);
-    if (id === undefined) {
-      id = counter.next++;
-      mapBare.set(part, id);
-    }
-    ids[last] = id;
-  }
-  return { parts, ids, len, bare };
+  return lines;
 }
 
-/** Greedy Myers search over A[a0..a1) and B[b0..b1) (integer line IDs),
- *  mirroring makefun-diff's conventions exactly: X = last consumed old index
- *  in middle coordinates (-1 for none), diagonal k = X - Y, deletion
- *  candidate X+1 from diagonal k-1, insertion candidate X from diagonal k+1,
- *  deletion wins ties, no edge pruning, snake after every move, first path
- *  reaching both ends wins. Returns the op stream in reverse order as
- *  parallel arrays (op codes and middle-coordinate line indices). */
-function myers(A, a0, N, B, b0, M) {
-  const maxEdit = N + M;
-  const offset = maxEdit + 1;
-  // Frontiers indexed by k + offset; -2 marks "no path". Every slot in the
-  // active range is written each d (a value or -2), so no clearing pass runs.
-  let prev = new Int32Array(2 * maxEdit + 3).fill(-2);
-  let curr = new Int32Array(2 * maxEdit + 3).fill(-2);
-  // Per-d backtrack records: pre-snake X and the chosen move (1 = deletion).
-  const preX = [];
-  const choice = [];
+// Myers search over id arrays A (length n) and B (length m).
+// Returns { kind, len, d } where kind[i] is 0 (keep), 1 (delete old line)
+// or 2 (insert new line), in script order.
+function myers(A, B, n, m) {
+  const maxD = n + m;
+  const offset = maxD + 1;
+  const V = new Int32Array(2 * maxD + 3).fill(-1);
+  const trace = [];
 
-  // d = 0: snake from (-1, -1) on diagonal 0.
-  let x = -1;
-  let y = -1;
-  while (x + 1 < N && y + 1 < M && A[a0 + x + 1] === B[b0 + y + 1]) {
-    x++;
-    y++;
+  let foundD = -1;
+  {
+    let x = 0;
+    let y = 0;
+    while (x < n && y < m && A[x] === B[y]) {
+      x++;
+      y++;
+    }
+    V[offset] = x;
+    trace.push(V.slice(offset, offset + 1));
+    if (x === n && y === m) foundD = 0;
   }
-  preX.push(new Int32Array([-1]));
-  choice.push(new Uint8Array([0]));
-  if (x + 1 >= N && y + 1 >= M) return backtrack(preX, choice, 0, 0, x);
 
-  prev[offset] = x;
-  for (let d = 1; d <= maxEdit; d++) {
-    const pre = new Int32Array(d + 1);
-    const cho = new Uint8Array(d + 1);
-    preX.push(pre);
-    choice.push(cho);
-    for (let k = -d, j = 0; k <= d; k += 2, j++) {
-      const remX = prev[offset + k - 1];
-      const addX = prev[offset + k + 1];
-      const canRemove = remX !== -2 && remX + 1 < N;
-      const canAdd = addX !== -2 && addX - k < M;
-      if (!canRemove && !canAdd) {
-        curr[offset + k] = -2;
+  for (let d = 1; d <= maxD && foundD < 0; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      const idx = offset + k;
+      const vDel = V[idx - 1];
+      const vIns = V[idx + 1];
+      const delValid = vDel >= 0 && vDel < n;
+      const insValid = vIns >= 0 && vIns - k - 1 < m;
+      let x;
+      if (insValid && (!delValid || vIns > vDel + 1)) {
+        x = vIns;
+      } else if (delValid) {
+        x = vDel + 1;
+      } else {
+        V[idx] = -1;
         continue;
       }
-      const byDeletion = canRemove ? remX + 1 : -2;
-      const byInsertion = canAdd ? addX : -2;
-      let cx;
-      if (byDeletion >= byInsertion) {
-        cx = byDeletion;
-        cho[j] = 1;
-      } else {
-        cx = byInsertion;
-        cho[j] = 0;
+      let y = x - k;
+      while (x < n && y < m && A[x] === B[y]) {
+        x++;
+        y++;
       }
-      pre[j] = cx;
-      let cy = cx - k;
-      let sx = cx;
-      while (sx + 1 < N && cy + 1 < M && A[a0 + sx + 1] === B[b0 + cy + 1]) {
-        sx++;
-        cy++;
+      V[idx] = x;
+      if (x === n && y === m) {
+        foundD = d;
+        break;
       }
-      curr[offset + k] = sx;
-      if (sx + 1 >= N && cy + 1 >= M) return backtrack(preX, choice, d, k, sx);
     }
-    const swap = prev;
-    prev = curr;
-    curr = swap;
+    trace.push(V.slice(offset - d, offset + d + 1));
   }
-  throw new Error('makefun-diff: the search ended without reaching both ends');
-}
 
-/** Walk the recorded predecessors from (d, k, x) back to the start, emitting
- *  ops in reverse. */
-function backtrack(preX, choice, d, k, x) {
-  const ops = [];
-  const idx = [];
-  for (;;) {
-    const j = (k + d) >> 1;
-    const cx = preX[d][j];
-    // Snake keeps: old lines cx+1 .. x.
-    for (let i = x; i > cx; i--) {
-      ops.push(KEEP);
-      idx.push(i);
-    }
-    if (d === 0) break;
-    if (choice[d][j] === 1) {
-      ops.push(DEL);
-      idx.push(cx);
-      x = cx - 1;
-      k = k - 1;
+  const D = foundD;
+  const total = ((n + m - D) >> 1) + D;
+  const kind = new Int8Array(total);
+  let pos = total;
+  let x = n;
+  let y = m;
+  for (let d = D; d >= 1; d--) {
+    const k = x - y;
+    const prev = trace[d - 1];
+    const po = d - 1;
+    const vDel = k - 1 >= -po ? prev[k - 1 + po] : -1;
+    const vIns = k + 1 <= po ? prev[k + 1 + po] : -1;
+    const delValid = vDel >= 0 && vDel < n;
+    const insValid = vIns >= 0 && vIns - k - 1 < m;
+    if (insValid && (!delValid || vIns > vDel + 1)) {
+      for (let i = x - 1; i >= vIns; i--) {
+        pos--;
+        kind[pos] = 0;
+      }
+      pos--;
+      kind[pos] = 2;
+      x = vIns;
+      y = vIns - k - 1;
     } else {
-      ops.push(INS);
-      idx.push(cx - k);
-      x = cx;
-      k = k + 1;
+      const landing = vDel + 1;
+      for (let i = x - 1; i >= landing; i--) {
+        pos--;
+        kind[pos] = 0;
+      }
+      pos--;
+      kind[pos] = 1;
+      x = vDel;
+      y = vDel - k + 1;
     }
-    d--;
   }
-  return { ops, idx };
+  for (let i = x - 1; i >= 0; i--) {
+    pos--;
+    kind[pos] = 0;
+  }
+  return { kind, len: total, d: D };
 }
 
-/** makefun-diff 1.0.0's answer for one case's input. */
 export function run(input) {
-  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
-    throw new TypeError('makefun-diff: the input is { old, new }, two strings');
+  const oldLines = tokenize(input.old);
+  const newLines = tokenize(input.new);
+  const N = oldLines.length;
+  const M = newLines.length;
+
+  let p = 0;
+  const minNM = N < M ? N : M;
+  while (p < minNM && oldLines[p] === newLines[p]) p++;
+  let s = 0;
+  const maxS = minNM - p;
+  while (s < maxS && oldLines[N - 1 - s] === newLines[M - 1 - s]) s++;
+
+  const n = N - p - s;
+  const m = M - p - s;
+
+  let kind;
+  let kindLen;
+  if (n === 0 && m === 0) {
+    return `makefun-diff/1 old=${N} new=${M} hunks=0 deleted=0 inserted=0\n`;
+  } else if (n === 0) {
+    kind = new Int8Array(m).fill(2);
+    kindLen = m;
+  } else if (m === 0) {
+    kind = new Int8Array(n).fill(1);
+    kindLen = n;
+  } else {
+    const map = new Map();
+    const A = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const line = oldLines[p + i];
+      let id = map.get(line);
+      if (id === undefined) {
+        id = map.size;
+        map.set(line, id);
+      }
+      A[i] = id;
+    }
+    const B = new Int32Array(m);
+    for (let j = 0; j < m; j++) {
+      const id = map.get(newLines[p + j]);
+      B[j] = id === undefined ? -1 : id;
+    }
+    const res = myers(A, B, n, m);
+    kind = res.kind;
+    kindLen = res.len;
   }
-  const mapNl = new Map();
-  const mapBare = new Map();
-  const counter = { next: 0 };
-  const a = tokenize(input.old, mapNl, mapBare, counter);
-  const b = tokenize(input.new, mapNl, mapBare, counter);
-  const n = a.len;
-  const m = b.len;
-  const A = a.ids;
-  const B = b.ids;
 
-  // The common prefix, then the common suffix of what is left.
-  let prefix = 0;
-  const lim = n < m ? n : m;
-  while (prefix < lim && A[prefix] === B[prefix]) prefix++;
-  let suffix = 0;
-  const limS = (n - prefix < m - prefix ? n - prefix : m - prefix);
-  while (suffix < limS && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
-
-  // Build the change list directly from the op stream: prefix keeps, the
-  // middle edit script, suffix keeps. A change is a stretch of deletions and
-  // insertions between kept lines, at old line o and new line p.
-  const changes = [];
+  // Collect change runs (maximal non-keep stretches) in middle coordinates.
+  const rOldStart = [];
+  const rOldCnt = [];
+  const rNewStart = [];
+  const rNewCnt = [];
   let deleted = 0;
   let inserted = 0;
-  let o = prefix;
-  let p = prefix;
-  let cur = null;
-  const mid = myers(A, prefix, n - suffix - prefix, B, prefix, m - suffix - prefix);
-  const ops = mid.ops;
-  const idx = mid.idx;
-  for (let t = ops.length - 1; t >= 0; t--) {
-    const op = ops[t];
-    if (op === KEEP) {
-      o++;
-      p++;
-      cur = null;
-    } else if (op === DEL) {
-      if (cur === null) {
-        cur = { o, p, dels: 0, ins: 0 };
-        changes.push(cur);
+  {
+    let op = 0;
+    let oldPos = 0;
+    let newPos = 0;
+    while (op < kindLen) {
+      if (kind[op] === 0) {
+        op++;
+        oldPos++;
+        newPos++;
+        continue;
       }
-      cur.dels++;
-      o++;
-      deleted++;
-    } else {
-      if (cur === null) {
-        cur = { o, p, dels: 0, ins: 0 };
-        changes.push(cur);
+      const os = oldPos;
+      const ns = newPos;
+      let dc = 0;
+      let ic = 0;
+      while (op < kindLen && kind[op] !== 0) {
+        if (kind[op] === 1) {
+          dc++;
+          oldPos++;
+        } else {
+          ic++;
+          newPos++;
+        }
+        op++;
       }
-      cur.ins++;
-      p++;
-      inserted++;
+      rOldStart.push(os);
+      rOldCnt.push(dc);
+      rNewStart.push(ns);
+      rNewCnt.push(ic);
+      deleted += dc;
+      inserted += ic;
     }
   }
 
-  // The hunks: change runs at most 2 * CONTEXT kept lines apart share one.
-  const hunks = [];
-  for (const c of changes) {
-    const h = hunks[hunks.length - 1];
-    const prev = h === undefined ? undefined : h[h.length - 1];
-    if (prev !== undefined && c.o - (prev.o + prev.dels) <= 2 * CONTEXT) h.push(c);
-    else hunks.push([c]);
+  const R = rOldStart.length;
+  if (R === 0) {
+    return `makefun-diff/1 old=${N} new=${M} hunks=0 deleted=0 inserted=0\n`;
   }
 
-  const aParts = a.parts;
-  const bParts = b.parts;
-  const aBareAt = a.bare ? n - 1 : -1;
-  const bBareAt = b.bare ? m - 1 : -1;
-  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
-  for (const h of hunks) {
-    const first = h[0];
-    const last = h[h.length - 1];
-    const oldStart = first.o - CONTEXT > 0 ? first.o - CONTEXT : 0;
-    const newStart = first.p - (first.o - oldStart);
-    const afterRaw = n - (last.o + last.dels);
-    const after = afterRaw < CONTEXT ? afterRaw : CONTEXT;
-    const oldEnd = last.o + last.dels + after;
-    const newEnd = last.p + last.ins + after;
-    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
-    let at = oldStart;
-    for (const c of h) {
-      for (; at < c.o; at++) out.push(at === aBareAt ? `=${aParts[at]}\n%\n` : `=${aParts[at]}\n`);
-      for (let i = 0; i < c.dels; i++) {
-        const li = c.o + i;
-        out.push(li === aBareAt ? `-${aParts[li]}\n%\n` : `-${aParts[li]}\n`);
+  // Group runs into hunks: a gap of at most 6 kept lines merges.
+  const hunkFirst = [];
+  const hunkLast = [];
+  {
+    let i = 0;
+    while (i < R) {
+      let j = i;
+      while (j + 1 < R) {
+        const gap = rOldStart[j + 1] - (rOldStart[j] + rOldCnt[j]);
+        if (gap > 6) break;
+        j++;
       }
-      for (let i = 0; i < c.ins; i++) {
-        const li = c.p + i;
-        out.push(li === bBareAt ? `+${bParts[li]}\n%\n` : `+${bParts[li]}\n`);
-      }
-      at = c.o + c.dels;
+      hunkFirst.push(i);
+      hunkLast.push(j);
+      i = j + 1;
     }
-    for (; at < oldEnd; at++) out.push(at === aBareAt ? `=${aParts[at]}\n%\n` : `=${aParts[at]}\n`);
   }
-  return out.join('');
+
+  const parts = [
+    `makefun-diff/1 old=${N} new=${M} hunks=${hunkFirst.length} deleted=${deleted} inserted=${inserted}\n`,
+  ];
+
+  const emitKeep = (t) => {
+    const line = oldLines[t];
+    parts.push('=', line);
+    if (line.charCodeAt(line.length - 1) !== 10) parts.push('\n%\n');
+  };
+  const emitDel = (t) => {
+    const line = oldLines[t];
+    parts.push('-', line);
+    if (line.charCodeAt(line.length - 1) !== 10) parts.push('\n%\n');
+  };
+  const emitIns = (t) => {
+    const line = newLines[t];
+    parts.push('+', line);
+    if (line.charCodeAt(line.length - 1) !== 10) parts.push('\n%\n');
+  };
+
+  for (let h = 0; h < hunkFirst.length; h++) {
+    const i = hunkFirst[h];
+    const j = hunkLast[h];
+    const keepsBefore = p + rOldStart[i];
+    const ctxB = keepsBefore < 3 ? keepsBefore : 3;
+    const lastOldEnd = rOldStart[j] + rOldCnt[j];
+    const keepsAfter = s + (n - lastOldEnd);
+    const ctxA = keepsAfter < 3 ? keepsAfter : 3;
+    const oldStartFull = p + rOldStart[i] - ctxB;
+    const oldEndFull = p + lastOldEnd + ctxA;
+    const newStartFull = p + rNewStart[i] - ctxB;
+    const newEndFull = p + rNewStart[j] + rNewCnt[j] + ctxA;
+    parts.push(
+      `@ ${oldStartFull + 1} ${oldEndFull - oldStartFull} ${newStartFull + 1} ${newEndFull - newStartFull}\n`,
+    );
+    for (let t = oldStartFull; t < p + rOldStart[i]; t++) emitKeep(t);
+    for (let r = i; r <= j; r++) {
+      const oBase = p + rOldStart[r];
+      for (let t = 0; t < rOldCnt[r]; t++) emitDel(oBase + t);
+      const nBase = p + rNewStart[r];
+      for (let t = 0; t < rNewCnt[r]; t++) emitIns(nBase + t);
+      if (r < j) {
+        const from = p + rOldStart[r] + rOldCnt[r];
+        const to = p + rOldStart[r + 1];
+        for (let t = from; t < to; t++) emitKeep(t);
+      }
+    }
+    for (let t = p + lastOldEnd; t < oldEndFull; t++) emitKeep(t);
+  }
+
+  return parts.join('');
 }
